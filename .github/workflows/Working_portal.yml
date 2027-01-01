@@ -2,6 +2,7 @@ name: Portal APK
 on:
   release:
     types: [published]
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
@@ -10,28 +11,40 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      TAG: ${{ github.event.release.tag_name }}
     steps:
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
+      - name: Find the release
+        run: |
+          TAG="${{ github.event.release.tag_name }}"
+          if [ -z "$TAG" ]; then
+            TAG=$(gh api "repos/$GH_REPO/releases" -q 'map(select(any(.assets[]; .name | endswith(".zip")))) | sort_by(.published_at) | last | .tag_name')
+          fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
       - name: Unzip source
         run: |
           gh release download "$TAG" -p '*.zip' -D in
           unzip -q in/*.zip -d src
-      - name: Reuse one signing key so updates install
+      - name: Reuse one signing key (private repos only)
+        if: github.event.repository.private
         run: |
           mkdir -p ~/.android
           gh release download signing -p debug.keystore -D ~/.android || {
             keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname CN=Portal
-            gh release create signing ~/.android/debug.keystore --notes "Debug signing key. Keep this repo private."
+            gh release create signing ~/.android/debug.keystore --latest=false --notes "Debug signing key. Keep this repo private."
           }
       - name: Build APK
+        id: build
         run: |
           cd "$(dirname "$(find src -name gradlew | head -1)")"
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "ndk;27.0.12077973" "cmake;3.22.1" > /dev/null
-          bash gradlew assembleDebug
-          cp app/build/outputs/apk/debug/*.apk "$GITHUB_WORKSPACE/Portal-$TAG.apk"
           echo "DIR=$PWD" >> "$GITHUB_ENV"
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "ndk;27.0.12077973" "cmake;3.22.1" > /dev/null
+          set -o pipefail
+          bash gradlew assembleDebug 2>&1 | tee "$GITHUB_WORKSPACE/build-log.txt"
+          cp app/build/outputs/apk/debug/*.apk "$GITHUB_WORKSPACE/Portal-$TAG.apk"
       - run: gh release upload "$TAG" Portal-*.apk --clobber
+      - name: Save the log if the build fails
+        if: failure() && steps.build.outcome == 'failure'
+        run: gh release upload "$TAG" build-log.txt --clobber
       - name: Unit tests
         run: cd "$DIR" && bash gradlew testDebugUnitTest
